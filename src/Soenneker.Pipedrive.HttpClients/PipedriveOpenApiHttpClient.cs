@@ -21,6 +21,7 @@ public sealed class PipedriveOpenApiHttpClient : IPipedriveOpenApiHttpClient
     private readonly Uri _baseUrl;
     private readonly string _authHeaderName;
     private readonly string _authHeaderValueTemplate;
+    private volatile ClientLookup? _lastLookup;
     private readonly ConcurrentDictionary<string, byte> _clientIds = new();
     private readonly string _instanceId = Guid.NewGuid().ToString("N");
 
@@ -42,10 +43,16 @@ public sealed class PipedriveOpenApiHttpClient : IPipedriveOpenApiHttpClient
 
     public ValueTask<HttpClient> Get(string apiKey, CancellationToken cancellationToken = default)
     {
-        string clientId = GetClientId(apiKey);
-        _clientIds.TryAdd(clientId, 0);
+        ArgumentException.ThrowIfNullOrWhiteSpace(apiKey);
+        ClientLookup? lookup = _lastLookup;
+        if (lookup is null || !lookup.Key.TryGetTarget(out string? previous) || !ReferenceEquals(previous, apiKey))
+        {
+            string id = GetClientId(apiKey);
+            _clientIds.TryAdd(id, 0);
+            _lastLookup = lookup = new ClientLookup(new WeakReference<string>(apiKey), id);
+        }
 
-        return _httpClientCache.Get(clientId,
+        return _httpClientCache.Get(lookup.Id,
             (apiKey, baseUrl: _baseUrl, authHeaderName: _authHeaderName, authHeaderValueTemplate: _authHeaderValueTemplate), static state =>
             {
                 string authHeaderValue = state.authHeaderValueTemplate.Replace("{token}", state.apiKey, StringComparison.Ordinal);
