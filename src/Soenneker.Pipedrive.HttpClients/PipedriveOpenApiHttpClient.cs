@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using System.Collections.Generic;
 using System.Net.Http;
 using System.Threading;
@@ -21,7 +22,7 @@ public sealed class PipedriveOpenApiHttpClient : IPipedriveOpenApiHttpClient
     private readonly Uri _baseUrl;
     private readonly string _authHeaderName;
     private readonly string _authHeaderValueTemplate;
-    private volatile ClientLookup? _lastLookup;
+    private readonly ConditionalWeakTable<string, string> _lookups = new();
     private readonly ConcurrentDictionary<string, byte> _clientIds = new();
     private readonly string _instanceId = Guid.NewGuid().ToString("N");
 
@@ -44,15 +45,14 @@ public sealed class PipedriveOpenApiHttpClient : IPipedriveOpenApiHttpClient
     public ValueTask<HttpClient> Get(string apiKey, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(apiKey);
-        ClientLookup? lookup = _lastLookup;
-        if (lookup is null || !lookup.Key.TryGetTarget(out string? previous) || !ReferenceEquals(previous, apiKey))
+        string clientId = _lookups.GetOrAdd(apiKey, static (key, provider) =>
         {
-            string id = GetClientId(apiKey);
-            _clientIds.TryAdd(id, 0);
-            _lastLookup = lookup = new ClientLookup(new WeakReference<string>(apiKey), id);
-        }
+            string id = provider.GetClientId(key);
+            provider._clientIds.TryAdd(id, 0);
+            return id;
+        }, this);
 
-        return _httpClientCache.Get(lookup.Id,
+        return _httpClientCache.Get(clientId,
             (apiKey, baseUrl: _baseUrl, authHeaderName: _authHeaderName, authHeaderValueTemplate: _authHeaderValueTemplate), static state =>
             {
                 string authHeaderValue = state.authHeaderValueTemplate.Replace("{token}", state.apiKey, StringComparison.Ordinal);
@@ -70,7 +70,7 @@ public sealed class PipedriveOpenApiHttpClient : IPipedriveOpenApiHttpClient
 
     private string GetClientId(string apiKey)
     {
-        string value = string.Concat(apiKey, "\0", _baseUrl, "\0", _authHeaderName, "\0", _authHeaderValueTemplate);
+        string value = $"{apiKey}\0{_baseUrl}\0{_authHeaderName}\0{_authHeaderValueTemplate}";
 
         return $"{nameof(PipedriveOpenApiHttpClient)}:{_instanceId}:{XxHash3Util.Hash(value)}";
     }
