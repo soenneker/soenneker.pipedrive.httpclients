@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Collections.Generic;
 using System.Net.Http;
@@ -21,20 +20,23 @@ public sealed class PipedriveOpenApiHttpClient : IPipedriveOpenApiHttpClient
     private readonly IConfiguration _configuration;
     private readonly Uri _baseUrl;
     private readonly string _authHeaderName;
-    private readonly string _authHeaderValueTemplate;
+    private const string _defaultTemplate = "Bearer {token}";
+    private readonly string? _authHeaderValueTemplate;
     private readonly ConditionalWeakTable<string, string> _lookups = new();
-    private readonly ConcurrentDictionary<string, byte> _clientIds = new();
-    private readonly string _instanceId = Guid.NewGuid().ToString("N");
+    private readonly Lock _clientIdsLock = new();
+    private string? _firstClientId;
+    private HashSet<string>? _otherClientIds;
+    private readonly string _instanceId = CreateCacheKey();
 
-    private const string _prodBaseUrl = "https://api.pipedrive.com/api/v2/";
+    private static readonly Uri _prodBaseAddress = new("https://api.pipedrive.com/api/v2/");
 
     public PipedriveOpenApiHttpClient(IHttpClientCache httpClientCache, IConfiguration config)
     {
         _httpClientCache = httpClientCache;
         _configuration = config;
-        _baseUrl = new Uri(config["Pipedrive:ClientBaseUrl"] ?? _prodBaseUrl);
+        _baseUrl = config["Pipedrive:ClientBaseUrl"] is { } url ? new Uri(url) : _prodBaseAddress;
         _authHeaderName = config["Pipedrive:AuthHeaderName"] ?? "Authorization";
-        _authHeaderValueTemplate = config["Pipedrive:AuthHeaderValueTemplate"] ?? "Bearer {token}";
+        _authHeaderValueTemplate = config["Pipedrive:AuthHeaderValueTemplate"];
     }
 
     public ValueTask<HttpClient> Get(CancellationToken cancellationToken = default)
@@ -48,21 +50,23 @@ public sealed class PipedriveOpenApiHttpClient : IPipedriveOpenApiHttpClient
         string clientId = _lookups.GetOrAdd(apiKey, static (key, provider) =>
         {
             string id = provider.GetClientId(key);
-            provider._clientIds.TryAdd(id, 0);
+            provider.TrackClient(id);
             return id;
         }, this);
 
         return _httpClientCache.Get(clientId,
-            (apiKey, baseUrl: _baseUrl, authHeaderName: _authHeaderName, authHeaderValueTemplate: _authHeaderValueTemplate), static state =>
+            (apiKey, provider: this), static state =>
             {
-                string authHeaderValue = state.authHeaderValueTemplate.Replace("{token}", state.apiKey, StringComparison.Ordinal);
+                string authHeaderValue = state.provider._authHeaderValueTemplate is null
+                    ? "Bearer " + state.apiKey
+                    : state.provider._authHeaderValueTemplate.Replace("{token}", state.apiKey, StringComparison.Ordinal);
 
                 return new HttpClientOptions
                 {
-                    BaseAddress = state.baseUrl,
+                    BaseAddress = state.provider._baseUrl,
                     DefaultRequestHeaders = new Dictionary<string, string>
                     {
-                        {state.authHeaderName, authHeaderValue},
+                        {state.provider._authHeaderName, authHeaderValue},
                     }
                 };
             }, cancellationToken);
@@ -70,24 +74,53 @@ public sealed class PipedriveOpenApiHttpClient : IPipedriveOpenApiHttpClient
 
     private string GetClientId(string apiKey)
     {
-        string value = $"{apiKey}\0{_baseUrl}\0{_authHeaderName}\0{_authHeaderValueTemplate}";
+        string value = $"{apiKey}\0{_baseUrl}\0{_authHeaderName}\0{_authHeaderValueTemplate ?? _defaultTemplate}";
 
-        return $"{nameof(PipedriveOpenApiHttpClient)}:{_instanceId}:{XxHash3Util.Hash(value)}";
+        return $"{_instanceId}:{XxHash3Util.Hash(value)}";
+    }
+
+    private void TrackClient(string id)
+    {
+        lock (_clientIdsLock)
+        {
+            if (_firstClientId is null)
+                _firstClientId = id;
+            else if (_firstClientId != id)
+                (_otherClientIds ??= new HashSet<string>(StringComparer.Ordinal)).Add(id);
+        }
+    }
+
+    private (string? First, string[] Others) SnapshotClientIds()
+    {
+        // Never hold the lock while calling the cache or awaiting cleanup.
+        lock (_clientIdsLock)
+            return (_firstClientId, _otherClientIds is null ? [] : [.. _otherClientIds]);
+    }
+
+    private static string CreateCacheKey()
+    {
+        Span<byte> bytes = stackalloc byte[16];
+        Guid.NewGuid().TryWriteBytes(bytes);
+        return System.Buffers.Text.Base64Url.EncodeToString(bytes);
     }
 
     public void Dispose()
     {
-        foreach (string clientId in _clientIds.Keys)
-        {
+        (string? first, string[] others) = SnapshotClientIds();
+        if (first is not null)
+            _httpClientCache.RemoveSync(first);
+
+        foreach (string clientId in others)
             _httpClientCache.RemoveSync(clientId);
-        }
     }
 
     public async ValueTask DisposeAsync()
     {
-        foreach (string clientId in _clientIds.Keys)
-        {
+        (string? first, string[] others) = SnapshotClientIds();
+        if (first is not null)
+            await _httpClientCache.Remove(first);
+
+        foreach (string clientId in others)
             await _httpClientCache.Remove(clientId);
-        }
     }
 }
