@@ -22,11 +22,12 @@ public sealed class PipedriveOpenApiHttpClient : IPipedriveOpenApiHttpClient
     private readonly string _authHeaderName;
     private const string _defaultTemplate = "Bearer {token}";
     private readonly string? _authHeaderValueTemplate;
-    private readonly ConditionalWeakTable<string, string> _lookups = new();
+    private volatile WeakReference<string>? _firstApiKey;
+    private volatile ConditionalWeakTable<string, string>? _lookups;
     private readonly Lock _clientIdsLock = new();
     private string? _firstClientId;
     private HashSet<string>? _otherClientIds;
-    private readonly string _instanceId = CreateCacheKey();
+    private string? _instanceId;
 
     private static readonly Uri _prodBaseAddress = new("https://api.pipedrive.com/api/v2/");
 
@@ -47,12 +48,7 @@ public sealed class PipedriveOpenApiHttpClient : IPipedriveOpenApiHttpClient
     public ValueTask<HttpClient> Get(string apiKey, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(apiKey);
-        string clientId = _lookups.GetOrAdd(apiKey, static (key, provider) =>
-        {
-            string id = provider.GetClientId(key);
-            provider.TrackClient(id);
-            return id;
-        }, this);
+        string clientId = ResolveClientId(apiKey);
 
         return _httpClientCache.Get(clientId,
             (apiKey, provider: this), static state =>
@@ -79,14 +75,46 @@ public sealed class PipedriveOpenApiHttpClient : IPipedriveOpenApiHttpClient
         return $"{_instanceId}:{XxHash3Util.Hash(value)}";
     }
 
-    private void TrackClient(string id)
+    private string ResolveClientId(string apiKey)
+    {
+        if (_firstApiKey is { } first && first.TryGetTarget(out string? key) && ReferenceEquals(key, apiKey))
+            return _firstClientId!;
+
+        if (_lookups is { } lookups && lookups.TryGetValue(apiKey, out string? id))
+            return id;
+
+        return AddClientId(apiKey);
+    }
+
+    private string AddClientId(string apiKey)
     {
         lock (_clientIdsLock)
         {
-            if (_firstClientId is null)
-                _firstClientId = id;
-            else if (_firstClientId != id)
-                (_otherClientIds ??= new HashSet<string>(StringComparer.Ordinal)).Add(id);
+            // Publish the ID before the weak key. Single-key providers need no lookup table.
+            if (_firstApiKey is null)
+            {
+                _instanceId ??= CreateCacheKey();
+                _firstClientId = GetClientId(apiKey);
+                _firstApiKey = new WeakReference<string>(apiKey);
+                return _firstClientId;
+            }
+
+            if (_firstApiKey.TryGetTarget(out string? first) && first == apiKey)
+                return _firstClientId!;
+
+            if (_lookups is { } lookups && lookups.TryGetValue(apiKey, out string? existing))
+                return existing;
+
+            string id = GetClientId(apiKey);
+            if (id == _firstClientId)
+            {
+                _firstApiKey.SetTarget(apiKey);
+                return _firstClientId;
+            }
+
+            (_otherClientIds ??= new HashSet<string>(StringComparer.Ordinal)).Add(id);
+            (_lookups ??= new ConditionalWeakTable<string, string>()).Add(apiKey, id);
+            return id;
         }
     }
 
