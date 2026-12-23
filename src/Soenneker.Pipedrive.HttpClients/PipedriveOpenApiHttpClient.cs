@@ -10,6 +10,7 @@ using Soenneker.Extensions.Configuration;
 using Soenneker.Hashing.XxHash;
 using Soenneker.Pipedrive.HttpClients.Abstract;
 using Soenneker.Utils.HttpClientCache.Abstract;
+using Soenneker.Utils.HttpClientCache;
 
 namespace Soenneker.Pipedrive.HttpClients;
 
@@ -93,7 +94,7 @@ public sealed class PipedriveOpenApiHttpClient : IPipedriveOpenApiHttpClient
             // Publish the ID before the weak key. Single-key providers need no lookup table.
             if (_firstApiKey is null)
             {
-                _instanceId ??= CreateCacheKey();
+                _instanceId ??= HttpClientCacheKey.Create();
                 _firstClientId = GetClientId(apiKey);
                 _firstApiKey = new WeakReference<string>(apiKey);
                 return _firstClientId;
@@ -123,13 +124,6 @@ public sealed class PipedriveOpenApiHttpClient : IPipedriveOpenApiHttpClient
         // Never hold the lock while calling the cache or awaiting cleanup.
         lock (_clientIdsLock)
             return (_firstClientId, _otherClientIds is null ? [] : [.. _otherClientIds]);
-    }
-
-    private static string CreateCacheKey()
-    {
-        Span<byte> bytes = stackalloc byte[16];
-        Guid.NewGuid().TryWriteBytes(bytes);
-        return System.Buffers.Text.Base64Url.EncodeToString(bytes);
     }
 
     public void Dispose()
